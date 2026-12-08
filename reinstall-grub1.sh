@@ -2994,7 +2994,10 @@ save_password() {
     # 红帽把它 backport 到了 centos7 的 python2 上
     # 在其它发行版的 python2 上运行会出错
     elif is_have_cmd yum && is_have_cmd python2; then
-        crypted=$(python2 -c "import crypt, sys; print(crypt.crypt(sys.argv[1], crypt.mksalt(crypt.METHOD_SHA512)))" "$password")
+        crypted=$(python2 -c "import crypt, sys, random, string
+chars = string.ascii_letters + string.digits + './'
+salt = ''.join(random.choice(chars) for _ in range(16))
+print(crypt.crypt(sys.argv[1], '\$6\$' + salt))" "$password")
     else
         error_and_exit "Could not generate sha512 password."
     fi
@@ -3053,9 +3056,23 @@ find_main_disk() {
             # 因此只查找 / 分区
 
             install_pkg lsblk
-            # lvm 显示的是 /dev/mapper/xxx-yyy，再用第二条命令得到sda
-            mapper=$(mount | awk '$3=="/" {print $1}' | grep .)
-            xdas=$(lsblk -rn --inverse $mapper | grep -w disk | awk '{print $1}' | sort -u | grep .)
+            mapper=$(mount | awk '$3=="/" {print $1}' | head -1)
+            xdas=""
+            if [ -b "$mapper" ]; then
+                xdas=$(lsblk -rn --inverse "$mapper" 2>/dev/null | grep -w disk | awk '{print $1}' | sort -u | grep . || true)
+            fi
+            if [ -z "$xdas" ]; then
+                root_dev=$(df -P / | tail -1 | awk '{print $1}')
+                if [ -b "$root_dev" ]; then
+                    xdas=$(basename "$root_dev" | sed -E 's/p?[0-9]+$//')
+                fi
+            fi
+            if [ -z "$xdas" ]; then
+                xdas=$(ls -1 /sys/block 2>/dev/null | grep -Ev '^(loop|ram|sr|dm-|fd|md)' | sort -u || true)
+            fi
+            if [ -z "$xdas" ]; then
+                error_and_exit "Cannot detect main disk automatically. Please specify --target-disk /dev/sdX"
+            fi
 
             # 注意 wc -l 的坑
             # wc -l <<<"" 输出 1
@@ -3106,7 +3123,10 @@ find_main_disk() {
 
         # 获取 xda 的 id
         install_pkg fdisk
-        main_disk=$(fdisk -l /dev/$xda | grep 'Disk identifier' | awk '{print $NF}' | sed 's/0x//')
+        main_disk=$(fdisk -l /dev/$xda 2>/dev/null | grep 'Disk identifier' | awk '{print $NF}' | sed 's/0x//' || true)
+        if [ -z "$main_disk" ]; then
+            main_disk=$(od -An -tx4 -N4 -j440 "/dev/$xda" 2>/dev/null | tr -d ' \n' || true)
+        fi
     fi
 
     # 检查 id 格式是否正确
@@ -5367,6 +5387,13 @@ while true; do
         commit=$2
         shift 2
         ;;
+    --target-disk)
+        xda=${2##*/dev/}
+        if ! [ -b "/dev/$xda" ]; then
+            error_and_exit "Can't find Disk $2."
+        fi
+        shift 2
+        ;;
     --)
         shift
         verify_os_name "$@"
@@ -5918,6 +5945,13 @@ EOF
     elif is_use_local_grub1; then
         info grub1
         echo "$target_cfg"
+
+        if is_boot_in_separate_partition; then
+            info "copying files to /boot"
+            cp_boot_files_to_dir /boot
+            vmlinuz=/reinstall-vmlinuz
+            initrd=/reinstall-initrd
+        fi
 
         cp -f "$target_cfg" "$target_cfg.before-reinstall"
         sed -i "/^$BOOT_ENTEY_START_MARK/,/^$BOOT_ENTEY_END_MARK/d" "$target_cfg"
